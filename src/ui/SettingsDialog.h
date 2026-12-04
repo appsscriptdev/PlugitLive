@@ -2,6 +2,7 @@
 
 #include "LookAndFeel.h"
 #include "../engine/AudioEngine.h"
+#include "../midi/MidiController.h"
 #include "../plugins/PluginCacheManager.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -13,7 +14,7 @@ class SettingsContentComponent final : public juce::Component,
                                        private juce::ChangeListener,
                                        private juce::Timer {
 public:
-    SettingsContentComponent(AudioEngine& engine, PluginCacheManager& cache);
+    SettingsContentComponent(AudioEngine& engine, PluginCacheManager& cache, MidiController& midi);
     ~SettingsContentComponent() override;
 
     void paint(juce::Graphics& g) override;
@@ -25,10 +26,12 @@ private:
     void refreshFromEngine();
     void refreshLatencyLine();
     void refreshPluginStatus();
+    void refreshMidiStatus();
     void applyCurrentDeviceSelection();
 
     AudioEngine& engine;
     PluginCacheManager& cache;
+    MidiController& midi;
 
     juce::Label audioSectionLabel{"", "AUDIO INTERFACE (COREAUDIO)"};
     juce::Label inputLabel{"", "Input Device"};
@@ -53,6 +56,12 @@ private:
     juce::TextButton clearRescanButton{"Clear Cache & Full Rescan"};
     juce::TextButton viewFailuresButton{"View Failures"};
 
+    juce::Label midiSectionLabel{"", "MIDI CONTROL"};
+    juce::ToggleButton midiEnableToggle{"Enable MIDI Recall & Assign MIDI Note"};
+    juce::Label midiDeviceLabel{"", "MIDI Input"};
+    juce::ComboBox midiDeviceCombo;
+    juce::Label midiStatusLabel;
+
     bool updatingUi = false;
 };
 
@@ -60,13 +69,14 @@ class SettingsDialog final : public juce::DocumentWindow {
 public:
     SettingsDialog(AudioEngine& engine,
                    PluginCacheManager& cache,
+                   MidiController& midi,
                    std::function<void()> onClose)
         : DocumentWindow("PlugitLive Settings",
                          theme::bgMain,
                          DocumentWindow::closeButton),
           closeCallback(std::move(onClose)) {
         setUsingNativeTitleBar(true);
-        setContentOwned(new SettingsContentComponent(engine, cache), true);
+        setContentOwned(new SettingsContentComponent(engine, cache, midi), true);
         setResizable(false, false);
         centreWithSize(getWidth(), getHeight());
         setVisible(true);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(PlugitLive VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+project(PlugitLive VERSION 0.2.0 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,6 +36,8 @@ add_library(PlugitLiveCore STATIC
     src/engine/AudioEngine.cpp
     src/plugins/PluginCacheManager.h
     src/plugins/PluginCacheManager.cpp
+    src/midi/MidiController.h
+    src/midi/MidiController.cpp
     src/session/SessionManager.h
     src/session/SessionManager.cpp
 )
@@ -126,6 +128,8 @@ target_sources(PlugitLive PRIVATE
     src/ui/ChannelRackComponent.cpp
     src/ui/SettingsDialog.h
     src/ui/SettingsDialog.cpp
+    src/ui/SetListDialog.h
+    src/ui/SetListDialog.cpp
     src/ui/SnapshotDialog.h
     src/ui/SnapshotDialog.cpp
     src/ui/TopBarComponent.h

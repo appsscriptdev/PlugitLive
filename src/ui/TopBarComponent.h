@@ -23,6 +23,8 @@ public:
 
     std::function<void()> onAddChannel;
     std::function<void()> onOpenSettings;
+    std::function<void(uint64_t groupIdToEdit)> onOpenGroupEditor;
+    std::function<void(uint64_t groupIdForCapture)> onQuickCaptureInGroup;
     std::function<void(uint64_t snapshotIdToEdit)> onOpenSnapshotEditor;
     std::function<void()> onManageSnapshots;
 
@@ -30,7 +32,9 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refreshLabels();
-    void refreshSnapshotsCombo();
+    void refreshSnapshotButton();
+    void showLayeredSnapshotMenu();
+    void showQuickCreateMenu();
 
     AudioEngine& engine;
     PluginCacheManager& cache;
@@ -45,9 +49,8 @@ private:
     juce::TextButton addChannelButton{"+ Ch"};
     juce::TextButton settingsButton{"Settings"};
 
-    juce::ComboBox snapshotCombo;
+    juce::TextButton snapshotMenuButton;
     juce::TextButton saveSnapshotButton{"+"};
-    bool updatingCombo = false;
 };
 
 } // namespace plugit

@@ -8,11 +8,17 @@ PlugitLive is a fast, ultra-low-latency live plugin rack for macOS (Apple Silico
 
 ## Why PlugitLive?
 
-### Surgical Scoped Snapshots
+### Surgical Scoped Snapshots & Snapshot Groups
 Live shows move fast—and you shouldn't have to overwrite your whole mix just to change one setting for the next song.
 - **Instant Recall**: Switch snapshots right from the **top-right dropdown** in the main window (or press `⌘1`–`⌘9`).
 - **Limit Scope to Any Plugin or Parameter**: When saving a snapshot, choose whether to capture an entire plugin's state, channel gain/mute, or **only specific parameters**. Want a snapshot that changes *only* the Key and Scale in Waves Tune while leaving your EQ, compression, reverb, and every other channel completely untouched? Search for `Key` and `Scale`, check those two boxes, and save.
-- **Manage & Re-Capture Anytime**: Update an active snapshot's live values (`⇧⌘K`), edit its scope later, rename, or organize your setlist in the **Manage Snapshots** window.
+- **Snapshot Groups**: Define reusable scope groups (like *"Keys"* or *"Reverb"*) with mutually exclusive snapshots underneath, accessed via a layered submenu dropdown in the top bar—allowing multiple groups to stay active simultaneously while preserving standalone ungrouped snapshots.
+- **Manage & Re-Capture Anytime**: Update an active snapshot's live values (`⇧⌘K`), edit its scope later, rename, or organize your snapshots in the **Manage Snapshots** window.
+
+### Cue Set Lists, Custom Hotkeys & CoreMIDI Recall
+- **Pop-Out Cue Set List (`⌘L`)**: Build song-by-song cues in a dedicated **Cue Set List** window, picking one snapshot per Snapshot Group plus any ungrouped snapshots for each song.
+- **Show Transport & Custom Hotkeys**: Step cleanly through your set with `< Prev` / `Next >` (`⌘[` / `⌘]`), double-click cues to fire, or assign a custom per-cue hotkey combination.
+- **CoreMIDI Recall & MIDI Learn**: Enable MIDI in **Settings** (`⌘,`) to choose a MIDI input device (or **All MIDI Inputs**), then click **Assign MIDI Note** directly in Snapshot and Cue editors for hands-free pedal or controller recall.
 
 ### Flexible, Reorderable Channel Strips
 - **Organize Your Rack Your Way**: Drag channels by their grip handle (or click `<` / `>`) to arrange your strips in any order.
@@ -34,7 +40,7 @@ Live shows move fast—and you shouldn't have to overwrite your whole mix just t
 
 Pre-built **semi-signed (ad-hoc signed)** `.dmg` installers are available on [GitHub Releases](https://github.com/appsscriptdev/PlugitLive/releases):
 
-1. Download `PlugitLive-0.1.0-arm64.dmg` and drag **PlugitLive.app** into **Applications**.
+1. Download `PlugitLive-0.2.0-arm64.dmg` and drag **PlugitLive.app** into **Applications**.
 2. Because the build is ad-hoc signed rather than Apple Developer notarized, macOS Gatekeeper may ask for confirmation on first launch. Either:
    - Right-click `PlugitLive.app` → **Open** (or **System Settings → Privacy & Security → Open Anyway**), **or**
    - Clear the quarantine flag in Terminal:
@@ -52,6 +58,9 @@ Pre-built **semi-signed (ad-hoc signed)** `.dmg` installers are available on [Gi
 | `⌘,` | Audio & Plugin Settings |
 | `⌘K` | Save New Scoped Snapshot... |
 | `⇧⌘K` | Update Active Snapshot |
+| `⌘L` | Open Cue Set List... |
+| `⌘[` | Fire Previous Cue |
+| `⌘]` | Fire Next Cue |
 | `⌘1` – `⌘9` | Recall Snapshot 1–9 |
 
 ---
@@ -86,5 +95,5 @@ cmake --build build -j 8
 ### Package Semi-Signed DMG
 
 ```bash
-./scripts/package_dmg.sh 0.1.0
+./scripts/package_dmg.sh 0.2.0
 ```

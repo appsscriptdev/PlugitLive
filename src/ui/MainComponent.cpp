@@ -9,10 +9,19 @@ constexpr int kMenuSaveSession = 103;
 constexpr int kMenuSaveSessionAs = 104;
 constexpr int kMenuSettings = 105;
 
-constexpr int kMenuSaveSnapshot = 201;
-constexpr int kMenuUpdateSnapshot = 202;
-constexpr int kMenuManageSnapshots = 203;
-constexpr int kMenuSnapshotBase = 2000;
+constexpr int kMenuNewGroup = 201;
+constexpr int kMenuSaveSnapshot = 202;
+constexpr int kMenuUpdateSnapshot = 203;
+constexpr int kMenuManageSnapshots = 204;
+
+constexpr int kMenuOpenSetList = 301;
+constexpr int kMenuNextCue = 302;
+constexpr int kMenuPrevCue = 303;
+
+constexpr int kMenuQuickCaptureBase = 1000;
+constexpr int kMenuEditGroupBase = 2000;
+constexpr int kMenuSnapshotBase = 10000;
+constexpr int kMenuCueBase = 30000;
 } // namespace
 
 MainComponent::MainComponent()
@@ -26,6 +35,10 @@ MainComponent::MainComponent()
         closePluginEditor(chId, sId);
     };
 
+    midiController.onMidiNoteReceived = [this](int channel, int noteNumber) {
+        sessionManager.handleMidiNoteOn(channel, noteNumber);
+    };
+
     audioEngine.addChangeListener(this);
     sessionManager.addChangeListener(this);
 
@@ -34,6 +47,8 @@ MainComponent::MainComponent()
         audioEngine.setChannelOutputRouting(chId, {RoutingMode::Stereo, 0, 1});
     };
     topBar.onOpenSettings = [this] { openSettingsDialog(); };
+    topBar.onOpenGroupEditor = [this](uint64_t grpId) { openGroupEditor(grpId); };
+    topBar.onQuickCaptureInGroup = [this](uint64_t grpId) { openQuickGroupSnapshot(grpId); };
     topBar.onOpenSnapshotEditor = [this](uint64_t id) { openSnapshotEditor(id); };
     topBar.onManageSnapshots = [this] { openManageSnapshotsDialog(); };
 
@@ -44,10 +59,9 @@ MainComponent::MainComponent()
     addAndMakeVisible(topBar);
     addAndMakeVisible(channelRack);
 
-    // Initialize CoreAudio backend
     audioEngine.initializeAudio();
+    midiController.initializeMidi();
 
-    // Restore previous auto-saved session if present, else seed default 2-channel rack
     if (sessionManager.hasAutoSaveFile()) {
         if (!sessionManager.restoreAutoSave())
             sessionManager.newSession();
@@ -55,17 +69,15 @@ MainComponent::MainComponent()
         sessionManager.newSession();
     }
 
-    // Periodic auto-save every 30 seconds
     sessionManager.startPeriodicAutoSave(30000);
 
-    // Load cached AU/VST3 plugins; scan out-of-process if empty
     pluginCache.loadCacheFromDisk();
     if (pluginCache.getCachedPluginsSnapshot().isEmpty()) {
         pluginCache.startScanAsync(false);
     }
 
     channelRack.rebuildFromEngine();
-    setSize(1160, 640);
+    setSize(1180, 640);
 
     juce::MenuBarModel::setMacMainMenu(this);
 }
@@ -76,9 +88,12 @@ MainComponent::~MainComponent() {
     audioEngine.removeChangeListener(this);
     sessionManager.removeChangeListener(this);
     pluginWindows.clear();
+    setListDialog.reset();
+    quickGroupSnapshotDialog.reset();
     snapshotEditorDialog.reset();
     manageSnapshotsDialog.reset();
     settingsDialog.reset();
+    midiController.shutdownMidi();
     audioEngine.shutdownAudio();
     pluginCache.stopScan();
     setLookAndFeel(nullptr);
@@ -118,7 +133,7 @@ void MainComponent::updateWindowTitle() {
 // -----------------------------------------------------------------------------
 
 juce::StringArray MainComponent::getMenuBarNames() {
-    return {"File", "Snapshots"};
+    return {"File", "Snapshots", "Set List"};
 }
 
 juce::PopupMenu MainComponent::getMenuForIndex(int topLevelMenuIndex, const juce::String&) {
@@ -132,21 +147,88 @@ juce::PopupMenu MainComponent::getMenuForIndex(int topLevelMenuIndex, const juce
         menu.addSeparator();
         menu.addItem(kMenuSettings, "Settings...\tCmd+,");
     } else if (topLevelMenuIndex == 1) {
-        const uint64_t activeId = sessionManager.getActiveSnapshotId();
-        menu.addItem(kMenuSaveSnapshot, "Save Scoped Snapshot...\tCmd+K");
-        menu.addItem(kMenuUpdateSnapshot, "Update Active Snapshot\tShift+Cmd+K", activeId > 0, false);
-        menu.addItem(kMenuManageSnapshots, "Manage Snapshots...");
+        const uint64_t lastRecalled = sessionManager.getLastRecalledSnapshotId();
+        const uint64_t activeStandalone = sessionManager.getActiveSnapshotId();
+        const auto groups = sessionManager.getSnapshotGroups();
+        const auto allSnaps = sessionManager.getSnapshots();
 
-        const auto snaps = sessionManager.getSnapshots();
-        if (!snaps.empty()) {
+        menu.addItem(kMenuNewGroup, "New Snapshot Group...");
+        menu.addItem(kMenuSaveSnapshot, "Save Standalone Snapshot...\tCmd+K");
+        menu.addItem(kMenuUpdateSnapshot, "Update Last Recalled Snapshot\tShift+Cmd+K", lastRecalled > 0, false);
+        menu.addItem(kMenuManageSnapshots, "Manage Snapshots & Groups...");
+
+        auto findGlobalIdx = [&](uint64_t sid) -> int {
+            for (size_t i = 0; i < allSnaps.size(); ++i) {
+                if (allSnaps[i].snapshotId == sid)
+                    return static_cast<int>(i);
+            }
+            return -1;
+        };
+
+        if (!groups.empty()) {
             menu.addSeparator();
-            for (size_t i = 0; i < snaps.size(); ++i) {
-                const bool isActive = (snaps[i].snapshotId == activeId);
-                const juce::String shortcut = i < 9 ? ("\tCmd+" + juce::String(i + 1)) : juce::String();
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                const auto& g = groups[gi];
+                juce::PopupMenu sub;
+                const auto children = sessionManager.getSnapshotsInGroup(g.groupId);
+                if (children.empty()) {
+                    sub.addItem(99, "(No snapshots yet)", false, false);
+                } else {
+                    for (const auto& s : children) {
+                        const int idx = findGlobalIdx(s.snapshotId);
+                        if (idx >= 0) {
+                            sub.addItem(kMenuSnapshotBase + idx,
+                                        s.name,
+                                        true,
+                                        s.snapshotId == g.activeSnapshotId);
+                        }
+                    }
+                }
+                sub.addSeparator();
+                sub.addItem(kMenuQuickCaptureBase + static_cast<int>(gi), "+ Save Snapshot to \"" + g.name + "\"...");
+                sub.addItem(kMenuEditGroupBase + static_cast<int>(gi), "Edit \"" + g.name + "\" Scope...");
+
+                juce::String grpTitle = g.name;
+                if (g.activeSnapshotId > 0) {
+                    if (const auto* activeChild = sessionManager.findSnapshot(g.activeSnapshotId))
+                        grpTitle += "  [" + activeChild->name + "]";
+                }
+                menu.addSubMenu(grpTitle, sub, true, nullptr, g.activeSnapshotId > 0);
+            }
+        }
+
+        bool hasStandalone = false;
+        int shortcutNum = 1;
+        for (size_t i = 0; i < allSnaps.size(); ++i) {
+            if (allSnaps[i].groupId == 0) {
+                if (!hasStandalone) {
+                    menu.addSeparator();
+                    hasStandalone = true;
+                }
+                const juce::String shortcut = shortcutNum <= 9 ? ("\tCmd+" + juce::String(shortcutNum++)) : juce::String();
                 menu.addItem(kMenuSnapshotBase + static_cast<int>(i),
-                             snaps[i].name + shortcut,
+                             allSnaps[i].name + shortcut,
                              true,
-                             isActive);
+                             allSnaps[i].snapshotId == activeStandalone);
+            }
+        }
+    } else if (topLevelMenuIndex == 2) {
+        const auto cues = sessionManager.getSetListCues();
+        const uint64_t activeCue = sessionManager.getActiveCueId();
+
+        menu.addItem(kMenuOpenSetList, "Open Cue Set List...\tCmd+L");
+        menu.addSeparator();
+        menu.addItem(kMenuNextCue, "Fire Next Cue\tCmd+]", !cues.empty(), false);
+        menu.addItem(kMenuPrevCue, "Fire Previous Cue\tCmd+[", !cues.empty(), false);
+
+        if (!cues.empty()) {
+            menu.addSeparator();
+            for (size_t i = 0; i < cues.size(); ++i) {
+                const auto& c = cues[i];
+                juce::String label = juce::String(i + 1).paddedLeft('0', 2) + ". " + c.name;
+                if (c.hotkeyDescription.isNotEmpty())
+                    label += "\t" + c.hotkeyDescription;
+                menu.addItem(kMenuCueBase + static_cast<int>(i), label, true, c.cueId == activeCue);
             }
         }
     }
@@ -164,23 +246,50 @@ void MainComponent::menuItemSelected(int menuItemID, int) {
         handleSaveSessionAs();
     } else if (menuItemID == kMenuSettings) {
         openSettingsDialog();
+    } else if (menuItemID == kMenuNewGroup) {
+        openGroupEditor(0);
     } else if (menuItemID == kMenuSaveSnapshot) {
         openSnapshotEditor(0);
     } else if (menuItemID == kMenuUpdateSnapshot) {
-        const auto activeId = sessionManager.getActiveSnapshotId();
-        if (activeId > 0)
-            sessionManager.updateSnapshot(activeId);
+        const auto lastId = sessionManager.getLastRecalledSnapshotId();
+        if (lastId > 0)
+            sessionManager.updateSnapshot(lastId);
     } else if (menuItemID == kMenuManageSnapshots) {
         openManageSnapshotsDialog();
+    } else if (menuItemID == kMenuOpenSetList) {
+        openSetListDialog();
+    } else if (menuItemID == kMenuNextCue) {
+        sessionManager.fireNextCue();
+    } else if (menuItemID == kMenuPrevCue) {
+        sessionManager.firePreviousCue();
+    } else if (menuItemID >= kMenuCueBase) {
+        const auto cues = sessionManager.getSetListCues();
+        const size_t idx = static_cast<size_t>(menuItemID - kMenuCueBase);
+        if (idx < cues.size())
+            sessionManager.fireCue(cues[idx].cueId);
     } else if (menuItemID >= kMenuSnapshotBase) {
         const auto snaps = sessionManager.getSnapshots();
         const size_t idx = static_cast<size_t>(menuItemID - kMenuSnapshotBase);
         if (idx < snaps.size())
             sessionManager.recallSnapshot(snaps[idx].snapshotId);
+    } else if (menuItemID >= kMenuEditGroupBase) {
+        const auto groups = sessionManager.getSnapshotGroups();
+        const size_t gi = static_cast<size_t>(menuItemID - kMenuEditGroupBase);
+        if (gi < groups.size())
+            openGroupEditor(groups[gi].groupId);
+    } else if (menuItemID >= kMenuQuickCaptureBase) {
+        const auto groups = sessionManager.getSnapshotGroups();
+        const size_t gi = static_cast<size_t>(menuItemID - kMenuQuickCaptureBase);
+        if (gi < groups.size())
+            openQuickGroupSnapshot(groups[gi].groupId);
     }
 }
 
 bool MainComponent::keyPressed(const juce::KeyPress& key) {
+    // User-assigned cue hotkeys take priority
+    if (sessionManager.handleHotkey(key))
+        return true;
+
     const auto mods = key.getModifiers();
     if (!mods.isCommandDown())
         return false;
@@ -205,11 +314,23 @@ bool MainComponent::keyPressed(const juce::KeyPress& key) {
         openSettingsDialog();
         return true;
     }
+    if (ch == 'l' && !mods.isShiftDown()) {
+        openSetListDialog();
+        return true;
+    }
+    if (ch == ']' && !mods.isShiftDown()) {
+        sessionManager.fireNextCue();
+        return true;
+    }
+    if (ch == '[' && !mods.isShiftDown()) {
+        sessionManager.firePreviousCue();
+        return true;
+    }
     if (ch == 'k') {
         if (mods.isShiftDown()) {
-            const auto activeId = sessionManager.getActiveSnapshotId();
-            if (activeId > 0)
-                sessionManager.updateSnapshot(activeId);
+            const auto lastId = sessionManager.getLastRecalledSnapshotId();
+            if (lastId > 0)
+                sessionManager.updateSnapshot(lastId);
         } else {
             openSnapshotEditor(0);
         }
@@ -217,9 +338,9 @@ bool MainComponent::keyPressed(const juce::KeyPress& key) {
     }
     if (ch >= '1' && ch <= '9' && !mods.isShiftDown()) {
         const size_t idx = static_cast<size_t>(ch - '1');
-        const auto snaps = sessionManager.getSnapshots();
-        if (idx < snaps.size()) {
-            sessionManager.recallSnapshot(snaps[idx].snapshotId);
+        const auto standalone = sessionManager.getSnapshotsInGroup(0);
+        if (idx < standalone.size()) {
+            sessionManager.recallSnapshot(standalone[idx].snapshotId);
             return true;
         }
     }
@@ -327,9 +448,29 @@ void MainComponent::openSettingsDialog() {
         return;
     }
 
-    settingsDialog = std::make_unique<SettingsDialog>(audioEngine, pluginCache, [this] {
+    settingsDialog = std::make_unique<SettingsDialog>(audioEngine, pluginCache, midiController, [this] {
         settingsDialog.reset();
     });
+}
+
+void MainComponent::openGroupEditor(uint64_t groupIdToEdit) {
+    snapshotEditorDialog.reset();
+    snapshotEditorDialog = std::make_unique<SnapshotEditorDialog>(
+        audioEngine,
+        sessionManager,
+        midiController,
+        SnapshotEditorDialog::EditorMode::SnapshotGroup,
+        groupIdToEdit,
+        [this] { snapshotEditorDialog.reset(); });
+}
+
+void MainComponent::openQuickGroupSnapshot(uint64_t groupId) {
+    quickGroupSnapshotDialog.reset();
+    quickGroupSnapshotDialog = std::make_unique<QuickGroupSnapshotDialog>(
+        sessionManager,
+        midiController,
+        groupId,
+        [this] { quickGroupSnapshotDialog.reset(); });
 }
 
 void MainComponent::openSnapshotEditor(uint64_t snapshotIdToEdit) {
@@ -337,6 +478,8 @@ void MainComponent::openSnapshotEditor(uint64_t snapshotIdToEdit) {
     snapshotEditorDialog = std::make_unique<SnapshotEditorDialog>(
         audioEngine,
         sessionManager,
+        midiController,
+        SnapshotEditorDialog::EditorMode::StandaloneSnapshot,
         snapshotIdToEdit,
         [this] { snapshotEditorDialog.reset(); });
 }
@@ -350,8 +493,23 @@ void MainComponent::openManageSnapshotsDialog() {
     manageSnapshotsDialog = std::make_unique<ManageSnapshotsDialog>(
         audioEngine,
         sessionManager,
-        [this](uint64_t idToEdit) { openSnapshotEditor(idToEdit); },
+        midiController,
+        [this](uint64_t grpId) { openGroupEditor(grpId); },
+        [this](uint64_t grpId) { openQuickGroupSnapshot(grpId); },
+        [this](uint64_t snapId) { openSnapshotEditor(snapId); },
         [this] { manageSnapshotsDialog.reset(); });
+}
+
+void MainComponent::openSetListDialog() {
+    if (setListDialog != nullptr) {
+        setListDialog->toFront(true);
+        return;
+    }
+
+    setListDialog = std::make_unique<SetListDialog>(
+        sessionManager,
+        midiController,
+        [this] { setListDialog.reset(); });
 }
 
 void MainComponent::paint(juce::Graphics& g) {

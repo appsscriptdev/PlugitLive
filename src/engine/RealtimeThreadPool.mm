@@ -229,7 +229,7 @@ void RealtimeThreadPool::runWorkerLoop() {
             joinedWorkgroup = true;
     }
 
-    uint64_t seenGen = dispatchGeneration.load(std::memory_order_acquire);
+    uint64_t seenGen = 0;
 
     while (true) {
         // Hybrid spin-wait before sleeping on Mach semaphore

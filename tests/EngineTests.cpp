@@ -1,5 +1,6 @@
 #include "engine/AudioEngine.h"
 #include "engine/CoreAudioHalDriver.h"
+#include "midi/MidiController.h"
 #include "plugins/PluginCacheManager.h"
 #include "session/SessionManager.h"
 
@@ -921,6 +922,393 @@ bool testSessionSaveLoadAndAutoSaveRoundTrip() {
     return true;
 }
 
+// Test 13: Snapshot Groups Exclusive Recall & Multi-Group Live State
+bool testSnapshotGroupsExclusiveAndMultiLive() {
+    plugit::AudioEngine engine;
+    engine.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session(engine);
+
+    const uint64_t ch1 = engine.addChannel("Lead Vox", 2);
+    auto snap0 = engine.getChannelsSnapshot();
+
+    auto tune = std::make_shared<MockParamPlugin>("Waves Tune",
+                                                  "key", "Key", 0.10f,
+                                                  "scale", "Scale", 0.20f,
+                                                  "speed", "Speed", 0.50f);
+    auto eq = std::make_shared<MockParamPlugin>("Patina EQ",
+                                                "freq", "Freq", 0.30f,
+                                                "gain", "Gain", 0.40f,
+                                                "q", "Q", 0.50f);
+
+    juce::PluginDescription tuneDesc, eqDesc;
+    tune->fillInPluginDescription(tuneDesc);
+    eq->fillInPluginDescription(eqDesc);
+
+    const uint64_t slotTune = snap0[0].slots[0].slotId;
+    const uint64_t slotEq = snap0[0].slots[1].slotId;
+    engine.loadPluginInstance(ch1, slotTune, tune, tuneDesc);
+    engine.loadPluginInstance(ch1, slotEq, eq, eqDesc);
+
+    // Group 1: "Keys" scoped ONLY to Waves Tune -> Key + Scale (indices 0, 1)
+    plugit::SnapshotScopeSpec keysScope;
+    keysScope.slotSpecs.push_back({ch1, slotTune, plugit::SlotSnapshotMode::SelectedParams, false, {0, 1}});
+    const uint64_t grpKeys = session.createSnapshotGroup("Keys", keysScope);
+
+    // Group 2: "EQ Scene" scoped ONLY to Patina EQ (FullState)
+    plugit::SnapshotScopeSpec eqScope;
+    eqScope.slotSpecs.push_back({ch1, slotEq, plugit::SlotSnapshotMode::FullState, false, {}});
+    const uint64_t grpEq = session.createSnapshotGroup("EQ Scene", eqScope);
+
+    // Capture two mutually exclusive snapshots in "Keys"
+    *tune->p1 = 0.25f; // G
+    *tune->p2 = 0.10f; // Major
+    const uint64_t snapGMaj = session.captureSnapshotInGroup(grpKeys, "G Major");
+
+    *tune->p1 = 0.75f; // C
+    *tune->p2 = 0.80f; // Minor
+    const uint64_t snapCMin = session.captureSnapshotInGroup(grpKeys, "C Minor");
+
+    // Capture two mutually exclusive snapshots in "EQ Scene"
+    *eq->p1 = 0.35f;
+    *eq->p2 = 0.45f;
+    const uint64_t snapEqWarm = session.captureSnapshotInGroup(grpEq, "Warm");
+
+    *eq->p1 = 0.85f;
+    *eq->p2 = 0.90f;
+    const uint64_t snapEqBright = session.captureSnapshotInGroup(grpEq, "Bright");
+
+    // Also capture a standalone snapshot scoped ONLY to channel gain
+    engine.setChannelGain(ch1, 0.75f);
+    plugit::SnapshotScopeSpec mixScope;
+    mixScope.channelMixSpecs.push_back({ch1, true, false});
+    const uint64_t snapSoloBoost = session.captureSnapshot("Solo Boost", mixScope);
+
+    // Recall G Major in "Keys" + Warm in "EQ Scene" + Solo Boost standalone -> all 3 live simultaneously!
+    REQUIRE_TRUE(session.recallSnapshot(snapGMaj));
+    REQUIRE_TRUE(session.recallSnapshot(snapEqWarm));
+    engine.setChannelGain(ch1, 0.20f);
+    REQUIRE_TRUE(session.recallSnapshot(snapSoloBoost));
+
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == snapGMaj);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpEq) == snapEqWarm);
+    REQUIRE_TRUE(session.getActiveSnapshotId() == snapSoloBoost);
+
+    // Switch ONLY "Keys" to C Minor -> EQ Scene ("Warm") and standalone ("Solo Boost") remain live & untouched!
+    REQUIRE_TRUE(session.recallSnapshot(snapCMin));
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == snapCMin);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpEq) == snapEqWarm);
+    REQUIRE_TRUE(session.getActiveSnapshotId() == snapSoloBoost);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.75f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(tune->p2->get() - 0.80f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(eq->p1->get() - 0.35f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(engine.getChannelsSnapshot()[0].gainLinear - 0.75f) < 1e-5f);
+
+    // Switch "EQ Scene" to Bright -> "Keys" stays C Minor!
+    REQUIRE_TRUE(session.recallSnapshot(snapEqBright));
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == snapCMin);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpEq) == snapEqBright);
+    REQUIRE_TRUE(std::abs(eq->p1->get() - 0.85f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.75f) < 1e-5f);
+    return true;
+}
+
+// Test 14: Snapshot Groups XML Save/Load Round-Trip
+bool testSnapshotGroupsXmlRoundTrip() {
+    plugit::AudioEngine engine1;
+    engine1.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session1(engine1);
+
+    const uint64_t ch1 = engine1.addChannel("Vox", 1);
+    auto snap0 = engine1.getChannelsSnapshot();
+    const uint64_t slot0 = snap0[0].slots[0].slotId;
+
+    auto tune = std::make_shared<MockParamPlugin>("Waves Tune",
+                                                  "key", "Key", 0.20f,
+                                                  "scale", "Scale", 0.40f,
+                                                  "speed", "Speed", 0.60f);
+    juce::PluginDescription desc;
+    tune->fillInPluginDescription(desc);
+    engine1.loadPluginInstance(ch1, slot0, tune, desc);
+
+    plugit::SnapshotScopeSpec scope;
+    scope.slotSpecs.push_back({ch1, slot0, plugit::SlotSnapshotMode::SelectedParams, false, {0}});
+    const uint64_t grpId = session1.createSnapshotGroup("Keys", scope);
+
+    *tune->p1 = 0.30f;
+    const uint64_t s1 = session1.captureSnapshotInGroup(grpId, "G Major");
+    *tune->p1 = 0.70f;
+    const uint64_t s2 = session1.captureSnapshotInGroup(grpId, "C Major");
+    session1.recallSnapshot(s1);
+
+    // Also add one standalone snapshot
+    plugit::SnapshotScopeSpec mixScope;
+    mixScope.channelMixSpecs.push_back({ch1, true, false});
+    const uint64_t standaloneId = session1.captureSnapshot("Flat Mix", mixScope);
+
+    auto xml = session1.serializeSessionToXml();
+    REQUIRE_TRUE(xml != nullptr);
+
+    plugit::AudioEngine engine2;
+    engine2.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session2(engine2);
+
+    auto factory = [](const juce::PluginDescription& d) -> std::shared_ptr<juce::AudioPluginInstance> {
+        return std::make_shared<MockParamPlugin>(d.name,
+                                                 "key", "Key", 0.0f,
+                                                 "scale", "Scale", 0.0f,
+                                                 "speed", "Speed", 0.0f);
+    };
+
+    REQUIRE_TRUE(session2.deserializeSessionFromXml(*xml, false, factory));
+    const auto groups = session2.getSnapshotGroups();
+    REQUIRE_TRUE(groups.size() == 1);
+    REQUIRE_TRUE(groups[0].groupId == grpId);
+    REQUIRE_TRUE(groups[0].name == "Keys");
+    REQUIRE_TRUE(groups[0].activeSnapshotId == s1);
+    REQUIRE_TRUE(session2.getActiveSnapshotId() == standaloneId);
+    REQUIRE_TRUE(session2.getSnapshotsInGroup(grpId).size() == 2);
+    REQUIRE_TRUE(session2.getSnapshotsInGroup(0).size() == 1);
+
+    // Recall C Major from reloaded group -> updates active snapshot in Keys and Tune Key to 0.70f
+    REQUIRE_TRUE(session2.recallSnapshot(s2));
+    REQUIRE_TRUE(session2.getActiveSnapshotInGroup(grpId) == s2);
+    REQUIRE_TRUE(session2.getActiveSnapshotId() == standaloneId);
+    auto* reloadedInst = dynamic_cast<MockParamPlugin*>(engine2.getChannelsSnapshot()[0].slots[0].instancePtr);
+    REQUIRE_TRUE(reloadedInst != nullptr);
+    REQUIRE_TRUE(std::abs(reloadedInst->p1->get() - 0.70f) < 1e-5f);
+    return true;
+}
+
+// Test 15: Set List Cues Multi-Group, Standalone, Next/Prev & Hotkey Firing
+bool testSetListCuesAndHotkeys() {
+    plugit::AudioEngine engine;
+    engine.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session(engine);
+
+    const uint64_t ch1 = engine.addChannel("Vox", 2);
+    auto snap0 = engine.getChannelsSnapshot();
+
+    auto tune = std::make_shared<MockParamPlugin>("Waves Tune",
+                                                  "key", "Key", 0.10f,
+                                                  "scale", "Scale", 0.20f,
+                                                  "speed", "Speed", 0.50f);
+    auto eq = std::make_shared<MockParamPlugin>("Patina EQ",
+                                                "freq", "Freq", 0.30f,
+                                                "gain", "Gain", 0.40f,
+                                                "q", "Q", 0.50f);
+
+    juce::PluginDescription tuneDesc, eqDesc;
+    tune->fillInPluginDescription(tuneDesc);
+    eq->fillInPluginDescription(eqDesc);
+
+    const uint64_t slotTune = snap0[0].slots[0].slotId;
+    const uint64_t slotEq = snap0[0].slots[1].slotId;
+    engine.loadPluginInstance(ch1, slotTune, tune, tuneDesc);
+    engine.loadPluginInstance(ch1, slotEq, eq, eqDesc);
+
+    plugit::SnapshotScopeSpec keysScope;
+    keysScope.slotSpecs.push_back({ch1, slotTune, plugit::SlotSnapshotMode::SelectedParams, false, {0}});
+    const uint64_t grpKeys = session.createSnapshotGroup("Keys", keysScope);
+
+    plugit::SnapshotScopeSpec eqScope;
+    eqScope.slotSpecs.push_back({ch1, slotEq, plugit::SlotSnapshotMode::FullState, false, {}});
+    const uint64_t grpEq = session.createSnapshotGroup("EQ", eqScope);
+
+    *tune->p1 = 0.25f;
+    const uint64_t sG = session.captureSnapshotInGroup(grpKeys, "G Major");
+    *tune->p1 = 0.75f;
+    const uint64_t sC = session.captureSnapshotInGroup(grpKeys, "C Major");
+
+    *eq->p1 = 0.35f;
+    const uint64_t sEqWarm = session.captureSnapshotInGroup(grpEq, "Warm");
+    *eq->p1 = 0.85f;
+    const uint64_t sEqBright = session.captureSnapshotInGroup(grpEq, "Bright");
+
+    engine.setChannelGain(ch1, 0.90f);
+    plugit::SnapshotScopeSpec gainScope;
+    gainScope.channelMixSpecs.push_back({ch1, true, false});
+    const uint64_t sBoost = session.captureSnapshot("Boost", gainScope);
+
+    plugit::SetListCue cue1;
+    cue1.name = "Song 1";
+    cue1.groupSnapshotChoices[grpKeys] = sG;
+    cue1.groupSnapshotChoices[grpEq] = sEqWarm;
+    cue1.hotkeyDescription = juce::KeyPress(juce::KeyPress::F1Key).getTextDescription();
+    const uint64_t cue1Id = session.addCue(cue1);
+
+    plugit::SetListCue cue2;
+    cue2.name = "Song 2";
+    cue2.groupSnapshotChoices[grpKeys] = sC;
+    cue2.groupSnapshotChoices[grpEq] = sEqBright;
+    cue2.standaloneSnapshotIds.push_back(sBoost);
+    cue2.hotkeyDescription = juce::KeyPress(juce::KeyPress::F2Key).getTextDescription();
+    const uint64_t cue2Id = session.addCue(cue2);
+
+    // Mutate gain and fire Song 1 via Hotkey F1
+    engine.setChannelGain(ch1, 0.40f);
+    REQUIRE_TRUE(session.handleHotkey(juce::KeyPress(juce::KeyPress::F1Key)));
+    REQUIRE_TRUE(session.getActiveCueId() == cue1Id);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == sG);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpEq) == sEqWarm);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.25f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(eq->p1->get() - 0.35f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(engine.getChannelsSnapshot()[0].gainLinear - 0.40f) < 1e-5f); // Song 1 didn't include Boost
+
+    // Fire Next Cue -> Song 2
+    REQUIRE_TRUE(session.fireNextCue());
+    REQUIRE_TRUE(session.getActiveCueId() == cue2Id);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == sC);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpEq) == sEqBright);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.75f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(eq->p1->get() - 0.85f) < 1e-5f);
+    REQUIRE_TRUE(std::abs(engine.getChannelsSnapshot()[0].gainLinear - 0.90f) < 1e-5f);
+
+    // Fire Previous Cue -> Song 1
+    REQUIRE_TRUE(session.firePreviousCue());
+    REQUIRE_TRUE(session.getActiveCueId() == cue1Id);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.25f) < 1e-5f);
+    return true;
+}
+
+// Test 16: MIDI Learn & MIDI Recall for Snapshots and Cues
+bool testMidiLearnAndRecall() {
+    plugit::AudioEngine engine;
+    engine.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session(engine);
+    plugit::MidiController midi;
+    midi.onMidiNoteReceived = [&session](int ch, int note) {
+        session.handleMidiNoteOn(ch, note);
+    };
+
+    const uint64_t ch1 = engine.addChannel("Vox", 1);
+    auto snap0 = engine.getChannelsSnapshot();
+    const uint64_t slot0 = snap0[0].slots[0].slotId;
+
+    auto tune = std::make_shared<MockParamPlugin>("Waves Tune",
+                                                  "key", "Key", 0.15f,
+                                                  "scale", "Scale", 0.50f,
+                                                  "speed", "Speed", 0.50f);
+    juce::PluginDescription desc;
+    tune->fillInPluginDescription(desc);
+    engine.loadPluginInstance(ch1, slot0, tune, desc);
+
+    plugit::SnapshotScopeSpec scope;
+    scope.slotSpecs.push_back({ch1, slot0, plugit::SlotSnapshotMode::SelectedParams, false, {0}});
+    const uint64_t grpKeys = session.createSnapshotGroup("Keys", scope);
+
+    *tune->p1 = 0.20f;
+    const uint64_t snapA = session.captureSnapshotInGroup(grpKeys, "A");
+    *tune->p1 = 0.80f;
+    const uint64_t snapB = session.captureSnapshotInGroup(grpKeys, "B");
+
+    plugit::SetListCue cueA;
+    cueA.name = "Cue A";
+    cueA.groupSnapshotChoices[grpKeys] = snapA;
+    const uint64_t cueAId = session.addCue(cueA);
+
+    // When MIDI is disabled, injectNoteOnForTesting must do nothing
+    midi.injectNoteOnForTesting(1, 60);
+    REQUIRE_TRUE(session.getActiveCueId() == 0);
+
+    // Enable MIDI, learn Note 60 for Cue A, and Note 62 for Snapshot B
+    midi.setMidiEnabled(true);
+    plugit::MidiNoteBinding learnedCue;
+    midi.startMidiLearn([&learnedCue](plugit::MidiNoteBinding b) { learnedCue = b; });
+    midi.injectNoteOnForTesting(1, 60);
+    REQUIRE_TRUE(learnedCue.isValid());
+    REQUIRE_TRUE(learnedCue.noteNumber == 60);
+
+    cueA.midiBinding = learnedCue;
+    session.updateCue(cueAId, cueA);
+
+    plugit::MidiNoteBinding learnedSnap;
+    midi.startMidiLearn([&learnedSnap](plugit::MidiNoteBinding b) { learnedSnap = b; });
+    midi.injectNoteOnForTesting(2, 62);
+    REQUIRE_TRUE(learnedSnap.isValid());
+    REQUIRE_TRUE(learnedSnap.noteNumber == 62);
+    session.setSnapshotMidiBinding(snapB, learnedSnap);
+
+    // Trigger Cue A via MIDI Note 60 Ch 1
+    midi.injectNoteOnForTesting(1, 60);
+    REQUIRE_TRUE(session.getActiveCueId() == cueAId);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.20f) < 1e-5f);
+
+    // Trigger Snapshot B directly via MIDI Note 62 Ch 2
+    midi.injectNoteOnForTesting(2, 62);
+    REQUIRE_TRUE(session.getActiveSnapshotInGroup(grpKeys) == snapB);
+    REQUIRE_TRUE(std::abs(tune->p1->get() - 0.80f) < 1e-5f);
+    return true;
+}
+
+// Test 17: Set List Cues & MIDI Bindings XML Save/Load Round-Trip
+bool testSetListAndMidiXmlRoundTrip() {
+    plugit::AudioEngine engine1;
+    engine1.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session1(engine1);
+
+    const uint64_t ch1 = engine1.addChannel("Vox", 1);
+    auto snap0 = engine1.getChannelsSnapshot();
+    const uint64_t slot0 = snap0[0].slots[0].slotId;
+
+    auto tune = std::make_shared<MockParamPlugin>("Waves Tune",
+                                                  "key", "Key", 0.15f,
+                                                  "scale", "Scale", 0.50f,
+                                                  "speed", "Speed", 0.50f);
+    juce::PluginDescription desc;
+    tune->fillInPluginDescription(desc);
+    engine1.loadPluginInstance(ch1, slot0, tune, desc);
+
+    plugit::SnapshotScopeSpec scope;
+    scope.slotSpecs.push_back({ch1, slot0, plugit::SlotSnapshotMode::SelectedParams, false, {0}});
+    const uint64_t grpKeys = session1.createSnapshotGroup("Keys", scope);
+
+    *tune->p1 = 0.42f;
+    const uint64_t snapG = session1.captureSnapshotInGroup(grpKeys, "G");
+    session1.setSnapshotMidiBinding(snapG, {true, 1, 64});
+
+    plugit::SetListCue cue;
+    cue.name = "Opening Song";
+    cue.groupSnapshotChoices[grpKeys] = snapG;
+    cue.hotkeyDescription = "F5";
+    cue.midiBinding = {true, 3, 72};
+    const uint64_t cueId = session1.addCue(cue);
+    session1.fireCue(cueId);
+
+    auto xml = session1.serializeSessionToXml();
+    REQUIRE_TRUE(xml != nullptr);
+
+    plugit::AudioEngine engine2;
+    engine2.prepareForDirectProcessing(48000.0, 64, 0);
+    plugit::SessionManager session2(engine2);
+    auto factory = [](const juce::PluginDescription& d) -> std::shared_ptr<juce::AudioPluginInstance> {
+        return std::make_shared<MockParamPlugin>(d.name,
+                                                 "key", "Key", 0.0f,
+                                                 "scale", "Scale", 0.0f,
+                                                 "speed", "Speed", 0.0f);
+    };
+    REQUIRE_TRUE(session2.deserializeSessionFromXml(*xml, false, factory));
+
+    const auto* reloadedSnap = session2.findSnapshot(snapG);
+    REQUIRE_TRUE(reloadedSnap != nullptr);
+    REQUIRE_TRUE(reloadedSnap->midiBinding == (plugit::MidiNoteBinding{true, 1, 64}));
+
+    const auto cues = session2.getSetListCues();
+    REQUIRE_TRUE(cues.size() == 1);
+    REQUIRE_TRUE(cues[0].cueId == cueId);
+    REQUIRE_TRUE(cues[0].name == "Opening Song");
+    REQUIRE_TRUE(cues[0].hotkeyDescription == "F5");
+    REQUIRE_TRUE(cues[0].midiBinding == (plugit::MidiNoteBinding{true, 3, 72}));
+    REQUIRE_TRUE(session2.getActiveCueId() == cueId);
+
+    // Mutate Tune Key, then fire Cue via MIDI Note 72 Ch 3
+    auto* reloadedInst = dynamic_cast<MockParamPlugin*>(engine2.getChannelsSnapshot()[0].slots[0].instancePtr);
+    REQUIRE_TRUE(reloadedInst != nullptr);
+    *reloadedInst->p1 = 0.05f;
+    REQUIRE_TRUE(session2.handleMidiNoteOn(3, 72));
+    REQUIRE_TRUE(std::abs(reloadedInst->p1->get() - 0.42f) < 1e-5f);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -944,6 +1332,11 @@ int main() {
         {"Scoped Snapshot Parameter Isolation", testScopedSnapshotParamIsolation},
         {"Scoped Snapshot Full-State & Update Isolation", testScopedSnapshotFullStateAndUpdate},
         {"Session Save/Load & Auto-Save Round-Trip", testSessionSaveLoadAndAutoSaveRoundTrip},
+        {"Snapshot Groups Exclusive & Multi-Group Live", testSnapshotGroupsExclusiveAndMultiLive},
+        {"Snapshot Groups XML Save/Load Round-Trip", testSnapshotGroupsXmlRoundTrip},
+        {"Set List Cues, Next/Prev & Hotkey Firing", testSetListCuesAndHotkeys},
+        {"MIDI Learn & Recall for Snapshots and Cues", testMidiLearnAndRecall},
+        {"Set List Cues & MIDI Bindings XML Round-Trip", testSetListAndMidiXmlRoundTrip},
     };
 
     int passed = 0;

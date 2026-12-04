@@ -38,42 +38,15 @@ TopBarComponent::TopBarComponent(AudioEngine& eng, PluginCacheManager& cacheMgr,
             onOpenSettings();
     };
 
-    addAndMakeVisible(snapshotCombo);
-    snapshotCombo.setTooltip("Recall or manage session snapshots");
-    snapshotCombo.onChange = [this] {
-        if (updatingCombo)
-            return;
-        const int chosenId = snapshotCombo.getSelectedId();
-        if (chosenId >= 1000) {
-            const auto snaps = session.getSnapshots();
-            const size_t idx = static_cast<size_t>(chosenId - 1000);
-            if (idx < snaps.size())
-                session.recallSnapshot(snaps[idx].snapshotId);
-        } else if (chosenId == 1) {
-            refreshSnapshotsCombo();
-            if (onOpenSnapshotEditor)
-                onOpenSnapshotEditor(0);
-        } else if (chosenId == 2) {
-            const auto activeId = session.getActiveSnapshotId();
-            if (activeId > 0)
-                session.updateSnapshot(activeId);
-            refreshSnapshotsCombo();
-        } else if (chosenId == 3) {
-            refreshSnapshotsCombo();
-            if (onManageSnapshots)
-                onManageSnapshots();
-        }
-    };
+    addAndMakeVisible(snapshotMenuButton);
+    snapshotMenuButton.onClick = [this] { showLayeredSnapshotMenu(); };
 
     addAndMakeVisible(saveSnapshotButton);
-    saveSnapshotButton.setTooltip("Save Scoped Snapshot...");
-    saveSnapshotButton.onClick = [this] {
-        if (onOpenSnapshotEditor)
-            onOpenSnapshotEditor(0);
-    };
+    saveSnapshotButton.setTooltip("Create Snapshot Group or Scoped Snapshot...");
+    saveSnapshotButton.onClick = [this] { showQuickCreateMenu(); };
 
     refreshLabels();
-    refreshSnapshotsCombo();
+    refreshSnapshotButton();
     startTimerHz(4);
 }
 
@@ -86,7 +59,7 @@ TopBarComponent::~TopBarComponent() {
 
 void TopBarComponent::changeListenerCallback(juce::ChangeBroadcaster* source) {
     if (source == &session)
-        refreshSnapshotsCombo();
+        refreshSnapshotButton();
     refreshLabels();
 }
 
@@ -94,36 +67,202 @@ void TopBarComponent::timerCallback() {
     refreshLabels();
 }
 
-void TopBarComponent::refreshSnapshotsCombo() {
-    updatingCombo = true;
-    snapshotCombo.clear(juce::dontSendNotification);
+void TopBarComponent::refreshSnapshotButton() {
+    const auto groups = session.getSnapshotGroups();
+    const uint64_t activeStandalone = session.getActiveSnapshotId();
 
-    const auto snaps = session.getSnapshots();
-    const uint64_t activeId = session.getActiveSnapshotId();
-    int selectedItemId = 0;
-
-    for (size_t i = 0; i < snaps.size(); ++i) {
-        const int itemId = 1000 + static_cast<int>(i);
-        snapshotCombo.addItem(snaps[i].name, itemId);
-        if (snaps[i].snapshotId == activeId)
-            selectedItemId = itemId;
+    juce::StringArray activeLabels;
+    for (const auto& g : groups) {
+        if (g.activeSnapshotId > 0) {
+            if (const auto* s = session.findSnapshot(g.activeSnapshotId))
+                activeLabels.add(g.name + ": " + s->name);
+        }
+    }
+    if (activeStandalone > 0) {
+        if (const auto* s = session.findSnapshot(activeStandalone))
+            activeLabels.add(s->name);
     }
 
-    if (!snaps.empty())
-        snapshotCombo.addSeparator();
+    const juce::String chevron = juce::String::fromUTF8(" \xe2\x96\xbe");
+    if (activeLabels.isEmpty()) {
+        const auto totalCount = session.getSnapshots().size();
+        const auto groupCount = groups.size();
+        if (groupCount > 0)
+            snapshotMenuButton.setButtonText("Snapshots (" + juce::String(groupCount) + " grp)" + chevron);
+        else
+            snapshotMenuButton.setButtonText("Snapshots (" + juce::String(totalCount) + ")" + chevron);
+        snapshotMenuButton.setColour(juce::TextButton::buttonColourId, theme::bgControl);
+        snapshotMenuButton.setTooltip("Recall or manage snapshots and snapshot groups");
+    } else if (activeLabels.size() == 1) {
+        snapshotMenuButton.setButtonText(activeLabels[0] + chevron);
+        snapshotMenuButton.setColour(juce::TextButton::buttonColourId, theme::accent.withAlpha(0.22f));
+        snapshotMenuButton.setTooltip("Active: " + activeLabels[0]);
+    } else {
+        snapshotMenuButton.setButtonText(
+            activeLabels[0] + " +" + juce::String(activeLabels.size() - 1) + chevron);
+        snapshotMenuButton.setColour(juce::TextButton::buttonColourId, theme::accent.withAlpha(0.22f));
+        snapshotMenuButton.setTooltip("Live Snapshots:\n" + activeLabels.joinIntoString("\n"));
+    }
+}
 
-    snapshotCombo.addItem("Save New Snapshot...", 1);
-    snapshotCombo.addItem("Update Active Snapshot", 2);
-    snapshotCombo.setItemEnabled(2, activeId > 0);
-    snapshotCombo.addItem("Manage Snapshots...", 3);
+void TopBarComponent::showLayeredSnapshotMenu() {
+    const auto groups = session.getSnapshotGroups();
+    const auto allSnaps = session.getSnapshots();
+    const uint64_t activeStandalone = session.getActiveSnapshotId();
+    const uint64_t lastRecalled = session.getLastRecalledSnapshotId();
 
-    if (selectedItemId > 0)
-        snapshotCombo.setSelectedId(selectedItemId, juce::dontSendNotification);
-    else
-        snapshotCombo.setTextWhenNothingSelected(
-            snaps.empty() ? "Snapshots (0)" : "Recall Snapshot...");
+    juce::PopupMenu menu;
 
-    updatingCombo = false;
+    constexpr int kActionNewGroup = 1;
+    constexpr int kActionNewStandalone = 2;
+    constexpr int kActionUpdateLast = 3;
+    constexpr int kActionManage = 4;
+    constexpr int kQuickCaptureBase = 1000;
+    constexpr int kEditGroupBase = 2000;
+    constexpr int kRecallSnapBase = 10000;
+
+    auto findGlobalIndex = [&](uint64_t snapshotId) -> int {
+        for (size_t i = 0; i < allSnaps.size(); ++i) {
+            if (allSnaps[i].snapshotId == snapshotId)
+                return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    // 1. Layered Snapshot Groups (Group -> arrow -> child snapshots)
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const auto& g = groups[gi];
+        juce::PopupMenu subMenu;
+
+        const auto children = session.getSnapshotsInGroup(g.groupId);
+        if (children.empty()) {
+            subMenu.addItem(99, "(No snapshots yet)", false, false);
+        } else {
+            for (const auto& s : children) {
+                const int globalIdx = findGlobalIndex(s.snapshotId);
+                if (globalIdx >= 0) {
+                    subMenu.addItem(kRecallSnapBase + globalIdx,
+                                    s.name,
+                                    true,
+                                    s.snapshotId == g.activeSnapshotId);
+                }
+            }
+        }
+
+        subMenu.addSeparator();
+        subMenu.addItem(kQuickCaptureBase + static_cast<int>(gi), "+ Save Snapshot to \"" + g.name + "\"...");
+        subMenu.addItem(kEditGroupBase + static_cast<int>(gi), "Edit \"" + g.name + "\" Scope...");
+
+        juce::String groupTitle = g.name;
+        if (g.activeSnapshotId > 0) {
+            if (const auto* activeChild = session.findSnapshot(g.activeSnapshotId))
+                groupTitle += "  [" + activeChild->name + "]";
+        }
+
+        menu.addSubMenu(groupTitle, subMenu, true, nullptr, g.activeSnapshotId > 0);
+    }
+
+    // 2. Standalone (ungrouped) snapshots
+    bool hasStandalone = false;
+    for (size_t i = 0; i < allSnaps.size(); ++i) {
+        if (allSnaps[i].groupId == 0) {
+            if (!hasStandalone && !groups.empty())
+                menu.addSeparator();
+            hasStandalone = true;
+            menu.addItem(kRecallSnapBase + static_cast<int>(i),
+                         allSnaps[i].name,
+                         true,
+                         allSnaps[i].snapshotId == activeStandalone);
+        }
+    }
+
+    if (!groups.empty() || hasStandalone)
+        menu.addSeparator();
+
+    menu.addItem(kActionNewGroup, "New Snapshot Group...");
+    menu.addItem(kActionNewStandalone, "Save Standalone Snapshot...");
+    menu.addItem(kActionUpdateLast, "Update Last Recalled Snapshot", lastRecalled > 0, false);
+    menu.addItem(kActionManage, "Manage Snapshots & Groups...");
+
+    juce::Component::SafePointer<TopBarComponent> safeThis(this);
+    menu.showMenuAsync(
+        juce::PopupMenu::Options().withTargetComponent(&snapshotMenuButton).withMinimumWidth(210),
+        [safeThis, groups, allSnaps, lastRecalled](int chosenId) {
+            if (safeThis == nullptr || chosenId == 0)
+                return;
+
+            if (chosenId >= kRecallSnapBase) {
+                const size_t idx = static_cast<size_t>(chosenId - kRecallSnapBase);
+                if (idx < allSnaps.size())
+                    safeThis->session.recallSnapshot(allSnaps[idx].snapshotId);
+            } else if (chosenId >= kEditGroupBase) {
+                const size_t gi = static_cast<size_t>(chosenId - kEditGroupBase);
+                if (gi < groups.size() && safeThis->onOpenGroupEditor)
+                    safeThis->onOpenGroupEditor(groups[gi].groupId);
+            } else if (chosenId >= kQuickCaptureBase) {
+                const size_t gi = static_cast<size_t>(chosenId - kQuickCaptureBase);
+                if (gi < groups.size() && safeThis->onQuickCaptureInGroup)
+                    safeThis->onQuickCaptureInGroup(groups[gi].groupId);
+            } else if (chosenId == kActionNewGroup) {
+                if (safeThis->onOpenGroupEditor)
+                    safeThis->onOpenGroupEditor(0);
+            } else if (chosenId == kActionNewStandalone) {
+                if (safeThis->onOpenSnapshotEditor)
+                    safeThis->onOpenSnapshotEditor(0);
+            } else if (chosenId == kActionUpdateLast) {
+                if (lastRecalled > 0)
+                    safeThis->session.updateSnapshot(lastRecalled);
+            } else if (chosenId == kActionManage) {
+                if (safeThis->onManageSnapshots)
+                    safeThis->onManageSnapshots();
+            }
+        });
+}
+
+void TopBarComponent::showQuickCreateMenu() {
+    const auto groups = session.getSnapshotGroups();
+    if (groups.empty()) {
+        juce::PopupMenu menu;
+        menu.addItem(1, "New Snapshot Group...");
+        menu.addItem(2, "Save Standalone Snapshot...");
+        juce::Component::SafePointer<TopBarComponent> safeThis(this);
+        menu.showMenuAsync(
+            juce::PopupMenu::Options().withTargetComponent(&saveSnapshotButton),
+            [safeThis](int chosen) {
+                if (safeThis == nullptr)
+                    return;
+                if (chosen == 1 && safeThis->onOpenGroupEditor)
+                    safeThis->onOpenGroupEditor(0);
+                else if (chosen == 2 && safeThis->onOpenSnapshotEditor)
+                    safeThis->onOpenSnapshotEditor(0);
+            });
+        return;
+    }
+
+    juce::PopupMenu menu;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        menu.addItem(100 + static_cast<int>(i), "+ Save Snapshot to \"" + groups[i].name + "\"...");
+    }
+    menu.addSeparator();
+    menu.addItem(1, "New Snapshot Group...");
+    menu.addItem(2, "Save Standalone Snapshot...");
+
+    juce::Component::SafePointer<TopBarComponent> safeThis(this);
+    menu.showMenuAsync(
+        juce::PopupMenu::Options().withTargetComponent(&saveSnapshotButton),
+        [safeThis, groups](int chosen) {
+            if (safeThis == nullptr || chosen == 0)
+                return;
+            if (chosen >= 100) {
+                const size_t gi = static_cast<size_t>(chosen - 100);
+                if (gi < groups.size() && safeThis->onQuickCaptureInGroup)
+                    safeThis->onQuickCaptureInGroup(groups[gi].groupId);
+            } else if (chosen == 1 && safeThis->onOpenGroupEditor) {
+                safeThis->onOpenGroupEditor(0);
+            } else if (chosen == 2 && safeThis->onOpenSnapshotEditor) {
+                safeThis->onOpenSnapshotEditor(0);
+            }
+        });
 }
 
 void TopBarComponent::refreshLabels() {
@@ -171,10 +310,10 @@ void TopBarComponent::resized() {
     titleLabel.setBounds(area.removeFromLeft(90));
     audioStatusLabel.setBounds(area.removeFromLeft(152));
 
-    // Top-right anchored Snapshot dropdown + quick Save button
+    // Top-right anchored Layered Snapshot dropdown + quick '+' button
     saveSnapshotButton.setBounds(area.removeFromRight(28));
     area.removeFromRight(4);
-    snapshotCombo.setBounds(area.removeFromRight(170));
+    snapshotMenuButton.setBounds(area.removeFromRight(188));
     area.removeFromRight(10);
 
     settingsButton.setBounds(area.removeFromRight(70));

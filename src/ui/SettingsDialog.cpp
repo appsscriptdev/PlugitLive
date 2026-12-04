@@ -3,10 +3,13 @@
 
 namespace plugit {
 
-SettingsContentComponent::SettingsContentComponent(AudioEngine& eng, PluginCacheManager& cacheMgr)
-    : engine(eng), cache(cacheMgr) {
+SettingsContentComponent::SettingsContentComponent(AudioEngine& eng,
+                                                   PluginCacheManager& cacheMgr,
+                                                   MidiController& midiCtrl)
+    : engine(eng), cache(cacheMgr), midi(midiCtrl) {
     engine.addChangeListener(this);
     cache.addChangeListener(this);
+    midi.addChangeListener(this);
 
     auto styleHeader = [](juce::Label& l) {
         l.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
@@ -92,9 +95,39 @@ SettingsContentComponent::SettingsContentComponent(AudioEngine& eng, PluginCache
             log.isNotEmpty() ? log : "No scan failures recorded.");
     };
 
+    styleHeader(midiSectionLabel);
+    addAndMakeVisible(midiSectionLabel);
+
+    addAndMakeVisible(midiEnableToggle);
+    midiEnableToggle.onClick = [this] {
+        if (!updatingUi)
+            midi.setMidiEnabled(midiEnableToggle.getToggleState());
+    };
+
+    addAndMakeVisible(midiDeviceLabel);
+    addAndMakeVisible(midiDeviceCombo);
+    midiDeviceCombo.onChange = [this] {
+        if (updatingUi)
+            return;
+        const int sel = midiDeviceCombo.getSelectedId();
+        if (sel == 1) {
+            midi.setSelectedDeviceIdentifier({});
+        } else {
+            const auto devs = midi.getAvailableMidiInputs();
+            const int idx = sel - 100;
+            if (idx >= 0 && idx < devs.size())
+                midi.setSelectedDeviceIdentifier(devs[idx].identifier);
+        }
+    };
+
+    addAndMakeVisible(midiStatusLabel);
+    midiStatusLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+    midiStatusLabel.setColour(juce::Label::textColourId, theme::textMuted);
+
     refreshFromEngine();
     refreshPluginStatus();
-    setSize(580, 445);
+    refreshMidiStatus();
+    setSize(580, 555);
     startTimerHz(4);
 }
 
@@ -102,6 +135,7 @@ SettingsContentComponent::~SettingsContentComponent() {
     stopTimer();
     engine.removeChangeListener(this);
     cache.removeChangeListener(this);
+    midi.removeChangeListener(this);
 }
 
 void SettingsContentComponent::timerCallback() {
@@ -113,6 +147,8 @@ void SettingsContentComponent::changeListenerCallback(juce::ChangeBroadcaster* s
         refreshFromEngine();
     else if (source == &cache)
         refreshPluginStatus();
+    else if (source == &midi)
+        refreshMidiStatus();
 }
 
 void SettingsContentComponent::refreshFromEngine() {
@@ -225,6 +261,37 @@ void SettingsContentComponent::refreshPluginStatus() {
     viewFailuresButton.setEnabled(cache.getFailuresFile().existsAsFile());
 }
 
+void SettingsContentComponent::refreshMidiStatus() {
+    updatingUi = true;
+    const bool enabled = midi.isMidiEnabled();
+    midiEnableToggle.setToggleState(enabled, juce::dontSendNotification);
+
+    const auto devs = midi.getAvailableMidiInputs();
+    const juce::String selectedId = midi.getSelectedDeviceIdentifier();
+    midiDeviceCombo.clear(juce::dontSendNotification);
+    midiDeviceCombo.addItem("All MIDI Inputs", 1);
+    int targetId = 1;
+    for (int i = 0; i < devs.size(); ++i) {
+        const int id = 100 + i;
+        midiDeviceCombo.addItem(devs[i].name, id);
+        if (devs[i].identifier == selectedId)
+            targetId = id;
+    }
+    midiDeviceCombo.setSelectedId(targetId, juce::dontSendNotification);
+    midiDeviceCombo.setEnabled(enabled);
+
+    if (!enabled) {
+        midiStatusLabel.setText("MIDI recall disabled.", juce::dontSendNotification);
+    } else if (devs.isEmpty()) {
+        midiStatusLabel.setText("MIDI enabled — no CoreMIDI input devices detected.", juce::dontSendNotification);
+    } else {
+        midiStatusLabel.setText(
+            "MIDI enabled — listening on " + juce::String(midi.getActiveInputCount()) + " input device(s).",
+            juce::dontSendNotification);
+    }
+    updatingUi = false;
+}
+
 void SettingsContentComponent::applyCurrentDeviceSelection() {
     AudioEngine::AudioDeviceSettings s;
     s.inputDeviceName = inputDeviceCombo.getSelectedId() == 1 ? juce::String() : inputDeviceCombo.getText();
@@ -285,6 +352,14 @@ void SettingsContentComponent::resized() {
     clearRescanButton.setBounds(btnRow.removeFromLeft(195));
     btnRow.removeFromLeft(8);
     viewFailuresButton.setBounds(btnRow);
+
+    area.removeFromTop(14);
+    midiSectionLabel.setBounds(area.removeFromTop(20));
+    area.removeFromTop(6);
+    midiEnableToggle.setBounds(area.removeFromTop(24));
+    area.removeFromTop(6);
+    row(midiDeviceLabel, midiDeviceCombo);
+    midiStatusLabel.setBounds(area.removeFromTop(20));
 }
 
 } // namespace plugit

@@ -3,10 +3,12 @@
 #include "ChannelRackComponent.h"
 #include "LookAndFeel.h"
 #include "PluginWindow.h"
+#include "SetListDialog.h"
 #include "SettingsDialog.h"
 #include "SnapshotDialog.h"
 #include "TopBarComponent.h"
 #include "../engine/AudioEngine.h"
+#include "../midi/MidiController.h"
 #include "../plugins/PluginCacheManager.h"
 #include "../session/SessionManager.h"
 
@@ -44,8 +46,11 @@ private:
                           const juce::String& title);
     void closePluginEditor(uint64_t channelId, uint64_t slotId);
     void openSettingsDialog();
+    void openGroupEditor(uint64_t groupIdToEdit);
+    void openQuickGroupSnapshot(uint64_t groupId);
     void openSnapshotEditor(uint64_t snapshotIdToEdit);
     void openManageSnapshotsDialog();
+    void openSetListDialog();
 
     void handleNewSession();
     void handleOpenSession();
@@ -56,6 +61,7 @@ private:
     StudioLookAndFeel lookAndFeel;
     AudioEngine audioEngine;
     PluginCacheManager pluginCache;
+    MidiController midiController;
     SessionManager sessionManager;
 
     TopBarComponent topBar;
@@ -63,7 +69,9 @@ private:
 
     std::unique_ptr<SettingsDialog> settingsDialog;
     std::unique_ptr<SnapshotEditorDialog> snapshotEditorDialog;
+    std::unique_ptr<QuickGroupSnapshotDialog> quickGroupSnapshotDialog;
     std::unique_ptr<ManageSnapshotsDialog> manageSnapshotsDialog;
+    std::unique_ptr<SetListDialog> setListDialog;
     std::unique_ptr<juce::FileChooser> activeFileChooser;
     std::map<std::pair<uint64_t, uint64_t>, std::unique_ptr<PluginWindow>> pluginWindows;
 
