@@ -1,5 +1,7 @@
 # Build artifacts and app bundles
 build/
+dist/
+*.dmg
 PlugitLive.app/
 
 # macOS & IDE metadata
