@@ -1,0 +1,12 @@
+# Build artifacts and app bundles
+build/
+PlugitLive.app/
+
+# macOS & IDE metadata
+.DS_Store
+*.tmp
+*.user
+*.xcuserstate
+xcuserdata/
+.vscode/
+.idea/
